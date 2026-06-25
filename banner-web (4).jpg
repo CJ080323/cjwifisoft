@@ -1,0 +1,133 @@
+import ipaddress
+import json
+import logging
+import secrets
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from flask import current_app, request, session
+from werkzeug.security import check_password_hash as werkzeug_check_password_hash
+from werkzeug.security import generate_password_hash as werkzeug_generate_password_hash
+
+from app.db import execute_db, query_db
+
+try:
+    import bcrypt
+except ImportError:  # pragma: no cover - local fallback only
+    bcrypt = None
+
+
+def hash_password(password: str) -> str:
+    if bcrypt is not None:
+        return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    return werkzeug_generate_password_hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    if bcrypt is not None and password_hash.startswith("$2"):
+        try:
+            return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        except ValueError:
+            return False
+    return werkzeug_check_password_hash(password_hash, password)
+
+
+def client_ip() -> str:
+    if current_app.config.get("TRUST_PROXY_HEADERS"):
+        forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return request.remote_addr or "0.0.0.0"
+
+
+def is_admin_origin_allowed(ip_address: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_address)
+    except ValueError:
+        return False
+    return ip_obj.is_loopback or ip_obj in ipaddress.ip_network("10.0.0.0/24")
+
+
+def issue_csrf_token() -> str:
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+def validate_csrf_token(token: str | None) -> bool:
+    expected = session.get("_csrf_token")
+    return bool(expected and token and secrets.compare_digest(expected, token))
+
+
+def parse_positive_int(raw_value: str | None, default: int, minimum: int = 1, maximum: int = 100000) -> int:
+    try:
+        parsed = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return default
+    return min(max(parsed, minimum), maximum)
+
+
+def sanitize_voucher_code(raw_value: str | None) -> str:
+    value = (raw_value or "").strip().upper()
+    filtered = "".join(char for char in value if char.isalnum() or char in {"-", "_"})
+    return filtered[:24]
+
+
+def record_login_attempt(username: str, ip_address: str, success: bool) -> None:
+    execute_db(
+        """
+        INSERT INTO login_attempts (username, ip_address, success)
+        VALUES (?, ?, ?)
+        """,
+        (username, ip_address, 1 if success else 0),
+    )
+
+
+def login_attempts_exceeded(username: str, ip_address: str) -> bool:
+    row = query_db(
+        """
+        SELECT COUNT(*) AS count
+        FROM login_attempts
+        WHERE success = 0
+          AND (username = ? OR ip_address = ?)
+          AND strftime('%s', 'now') - strftime('%s', created_at) <= ?
+        """,
+        (username, ip_address, current_app.config["ADMIN_LOGIN_WINDOW_SECONDS"]),
+        one=True,
+    )
+    return row and row["count"] >= current_app.config["ADMIN_LOGIN_MAX_ATTEMPTS"]
+
+
+def cleanup_login_attempts() -> None:
+    execute_db(
+        """
+        DELETE FROM login_attempts
+        WHERE strftime('%s', 'now') - strftime('%s', created_at) > ?
+        """,
+        (current_app.config["ADMIN_LOGIN_WINDOW_SECONDS"] * 10,),
+    )
+
+
+def configure_logging() -> None:
+    log_dir = Path(current_app.config["LOG_DIR"])
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "gateway.log"
+        handler = RotatingFileHandler(log_file, maxBytes=1_000_000, backupCount=5)
+    except OSError:
+        log_dir = Path(current_app.instance_path) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(log_dir / "gateway.log", maxBytes=1_000_000, backupCount=5)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    app_logger = logging.getLogger("piso_wifi")
+    if not app_logger.handlers:
+        app_logger.setLevel(logging.INFO)
+        app_logger.addHandler(handler)
+    current_app.logger.handlers = app_logger.handlers
+    current_app.logger.setLevel(logging.INFO)
+
+
+def structured_log(event: str, **fields) -> None:
+    logging.getLogger("piso_wifi").info(json.dumps({"event": event, **fields}, sort_keys=True))

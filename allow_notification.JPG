@@ -1,0 +1,162 @@
+<?php
+
+declare(strict_types=1);
+
+function env_license_seed(): string
+{
+    $seed = getenv('CJ_LICENSE_SEED');
+    if (is_string($seed) && trim($seed) !== '') {
+        return trim($seed);
+    }
+    $legacy = getenv('PISO_LICENSE_SECRET');
+    if (is_string($legacy) && trim($legacy) !== '') {
+        return trim($legacy);
+    }
+    return '';
+}
+
+function utc_now_iso8601(): string
+{
+    return gmdate('Y-m-d\TH:i:s+00:00');
+}
+
+function base32_alnum(string $binary): string
+{
+    $encoded = rtrim(base64_encode($binary), '=');
+    $encoded = strtoupper($encoded);
+    $encoded = strtr($encoded, ['O' => '8', 'I' => '9', 'L' => '7', '+' => 'A', '/' => 'B']);
+    return preg_replace('/[^A-Z0-9]/', 'C', $encoded) ?? '';
+}
+
+function canonicalize_license_payload(array $payload): string
+{
+    $normalized = [
+        'customer_name' => trim((string)($payload['customer_name'] ?? '')),
+        'device_id' => strtoupper(trim((string)($payload['device_id'] ?? ''))),
+        'expires_at' => trim((string)($payload['expires_at'] ?? '')),
+        'issued_at' => trim((string)($payload['issued_at'] ?? '')),
+    ];
+    return json_encode($normalized, JSON_UNESCAPED_SLASHES) ?: '{}';
+}
+
+function sign_license_payload(array $payload, string $secret): string
+{
+    return hash_hmac('sha256', canonicalize_license_payload($payload), $secret);
+}
+
+function build_simple_license_key(string $deviceId, string $secret): string
+{
+    $cleanDeviceId = strtoupper(trim($deviceId));
+    $fingerprint = hash('sha256', $cleanDeviceId, true);
+    $tag = substr(base32_alnum($fingerprint), 0, 6);
+    $mac = hash_hmac('sha256', "CJ1|{$cleanDeviceId}", $secret, true);
+    $sig = substr(base32_alnum($mac), 0, 12);
+    return "CJ{$tag}-{$sig}";
+}
+
+function build_license_payload(string $deviceId, string $customerName = '', ?string $issuedAt = null, ?string $expiresAt = null): array
+{
+    return [
+        'device_id' => strtoupper(trim($deviceId)),
+        'customer_name' => trim($customerName),
+        'issued_at' => trim($issuedAt ?: utc_now_iso8601()),
+        'expires_at' => trim($expiresAt ?: ''),
+    ];
+}
+
+function build_license_token(array $payload, string $signature): string
+{
+    $canonical = canonicalize_license_payload($payload);
+    $encodedPayload = rtrim(strtr(base64_encode($canonical), '+/', '-_'), '=');
+    return 'LIC1.' . $encodedPayload . '.' . strtolower(trim($signature));
+}
+
+function license_storage_dir(): string
+{
+    return __DIR__ . DIRECTORY_SEPARATOR . 'data';
+}
+
+function license_json_db_path(): string
+{
+    return license_storage_dir() . DIRECTORY_SEPARATOR . 'licenses_db.json';
+}
+
+function license_excel_db_path(): string
+{
+    return license_storage_dir() . DIRECTORY_SEPARATOR . 'licenses_database.xls';
+}
+
+function load_license_rows(): array
+{
+    $path = license_json_db_path();
+    if (!is_file($path)) {
+        return [];
+    }
+    $raw = file_get_contents($path);
+    if ($raw === false || $raw === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function save_license_rows(array $rows): void
+{
+    $dir = license_storage_dir();
+    if (!is_dir($dir)) {
+        mkdir($dir, 0775, true);
+    }
+    file_put_contents(license_json_db_path(), json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+}
+
+function xml_escape(string $value): string
+{
+    return htmlspecialchars($value, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+}
+
+function export_license_rows_to_excel(array $rows): void
+{
+    $dir = license_storage_dir();
+    if (!is_dir($dir)) {
+        mkdir($dir, 0775, true);
+    }
+    $headers = ['Generated At', 'Device ID', 'Customer', 'Issued At', 'Expires At', 'License Key', 'License Token', 'Signature'];
+    $xml = [];
+    $xml[] = '<?xml version="1.0"?>';
+    $xml[] = '<?mso-application progid="Excel.Sheet"?>';
+    $xml[] = '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">';
+    $xml[] = '<Worksheet ss:Name="Licenses"><Table>';
+    $xml[] = '<Row>';
+    foreach ($headers as $header) {
+        $xml[] = '<Cell><Data ss:Type="String">' . xml_escape($header) . '</Data></Cell>';
+    }
+    $xml[] = '</Row>';
+    foreach ($rows as $row) {
+        $xml[] = '<Row>';
+        $values = [
+            (string)($row['generated_at'] ?? ''),
+            (string)($row['device_id'] ?? ''),
+            (string)($row['customer'] ?? ''),
+            (string)($row['issued_at'] ?? ''),
+            (string)($row['expires_at'] ?? ''),
+            (string)($row['license_key'] ?? ''),
+            (string)($row['license_token'] ?? ''),
+            (string)($row['signature'] ?? ''),
+        ];
+        foreach ($values as $value) {
+            $xml[] = '<Cell><Data ss:Type="String">' . xml_escape($value) . '</Data></Cell>';
+        }
+        $xml[] = '</Row>';
+    }
+    $xml[] = '</Table></Worksheet></Workbook>';
+    file_put_contents(license_excel_db_path(), implode("\n", $xml));
+}
+
+function append_license_record(array $record): int
+{
+    $rows = load_license_rows();
+    $rows[] = $record;
+    save_license_rows($rows);
+    export_license_rows_to_excel($rows);
+    return count($rows);
+}

@@ -1,0 +1,51 @@
+import subprocess
+from ipaddress import ip_address as parse_ip_address
+
+from flask import current_app
+
+from .network import normalize_mac
+from .security import structured_log
+
+
+def run_system_script(script_path: str, *args: str) -> subprocess.CompletedProcess:
+    command = [script_path, *args]
+    try:
+        return subprocess.run(command, check=False, capture_output=True, text=True)
+    except OSError as exc:
+        structured_log("system_script_error", script=script_path, args=list(args), error=str(exc))
+        return subprocess.CompletedProcess(command, 127, "", str(exc))
+
+
+def authorize_device(mac_address: str, ip_address: str, rate_up: str, rate_down: str) -> None:
+    if not normalize_mac(mac_address):
+        return
+    try:
+        parse_ip_address(ip_address)
+    except ValueError:
+        return
+    run_system_script(current_app.config["IPTABLES_SCRIPT"], "authorize", mac_address, ip_address)
+    run_system_script(current_app.config["TC_SCRIPT"], "authorize", ip_address, rate_up, rate_down)
+    structured_log("firewall_authorize", mac=mac_address, ip=ip_address, rate_up=rate_up, rate_down=rate_down)
+
+
+def revoke_device(mac_address: str, ip_address: str) -> None:
+    if not normalize_mac(mac_address):
+        return
+    try:
+        parse_ip_address(ip_address)
+    except ValueError:
+        return
+    run_system_script(current_app.config["IPTABLES_SCRIPT"], "revoke", mac_address, ip_address)
+    run_system_script(current_app.config["TC_SCRIPT"], "revoke", ip_address)
+    structured_log("firewall_revoke", mac=mac_address, ip=ip_address)
+
+
+def apply_base_rules() -> None:
+    run_system_script(
+        current_app.config["IPTABLES_SCRIPT"],
+        "init",
+        current_app.config["WAN_INTERFACE"],
+        current_app.config["LAN_INTERFACE"],
+        current_app.config["PORTAL_IP"],
+        str(current_app.config["PORTAL_PORT"]),
+    )

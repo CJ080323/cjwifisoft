@@ -1,0 +1,14 @@
+from app.db import query_db
+
+
+def get_pricing_rows():
+    return query_db("SELECT * FROM pricing WHERE is_active = 1 ORDER BY coin_value ASC")
+
+
+def get_minutes_for_coin(coin_value: int) -> int:
+    row = query_db(
+        "SELECT minutes FROM pricing WHERE coin_value = ? AND is_active = 1",
+        (coin_value,),
+        one=True,
+    )
+    return int(row["minutes"]) if row else 0

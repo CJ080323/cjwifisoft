@@ -1,0 +1,235 @@
+import ipaddress
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from flask import current_app
+
+from app.db import execute_db, query_db
+
+
+MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+ETH_RE = re.compile(r"^(eth|enx|usb|enp|br-|wlan)")
+
+
+def normalize_mac(mac: str | None) -> str | None:
+    if not mac:
+        return None
+    candidate = mac.strip().lower().replace("-", ":")
+    return candidate if MAC_RE.match(candidate) else None
+
+
+def detect_client_ip(request) -> str:
+    if current_app.config.get("TRUST_PROXY_HEADERS"):
+        forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        ip = forwarded or request.remote_addr or "0.0.0.0"
+    else:
+        ip = request.remote_addr or "0.0.0.0"
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return "0.0.0.0"
+
+
+def lookup_mac(ip_address: str) -> str | None:
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as handle:
+            for line in handle.read().splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 4 and parts[0] == ip_address:
+                    return normalize_mac(parts[3])
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def ensure_device(mac_address: str, ip_address: str, hostname: str = ""):
+    row = query_db("SELECT id FROM devices WHERE mac_address = ?", (mac_address,), one=True)
+    if row:
+        execute_db(
+            """
+            UPDATE devices
+            SET ip_address = ?, hostname = COALESCE(NULLIF(?, ''), hostname),
+                last_seen = CURRENT_TIMESTAMP, last_portal_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (ip_address, hostname, row["id"]),
+        )
+        execute_db(
+            "INSERT INTO device_observations (mac_address, ip_address, source) VALUES (?, ?, 'portal')",
+            (mac_address, ip_address),
+        )
+        return row["id"]
+
+    device_id = execute_db(
+        """
+        INSERT INTO devices (mac_address, ip_address, hostname, last_portal_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        """,
+        (mac_address, ip_address, hostname),
+    )
+    execute_db(
+        "INSERT INTO device_observations (mac_address, ip_address, source) VALUES (?, ?, 'portal')",
+        (mac_address, ip_address),
+    )
+    return device_id
+
+
+def set_coin_target(mac_address: str, ttl_seconds: int | None = None) -> None:
+    ttl = ttl_seconds or current_app.config["COIN_SESSION_WINDOW_SECONDS"]
+    execute_db("REPLACE INTO settings (key, value) VALUES ('coin_target_mac', ?)", (mac_address,))
+    execute_db(
+        """
+        REPLACE INTO settings (key, value)
+        VALUES ('coin_target_expires_at', datetime('now', '+' || ? || ' seconds'))
+        """,
+        (ttl,),
+    )
+
+
+def get_coin_target() -> str | None:
+    mac_row = query_db("SELECT value FROM settings WHERE key = 'coin_target_mac'", one=True)
+    exp_row = query_db("SELECT value FROM settings WHERE key = 'coin_target_expires_at'", one=True)
+    if not mac_row or not exp_row:
+        return None
+    valid = query_db("SELECT datetime('now') < datetime(?) AS is_valid", (exp_row["value"],), one=True)
+    return mac_row["value"] if valid and valid["is_valid"] else None
+
+
+def portal_url(path: str = "") -> str:
+    port = current_app.config["PORTAL_PORT"]
+    suffix = "" if int(port) == 80 else f":{port}"
+    base = f"http://{current_app.config['PORTAL_IP']}{suffix}"
+    return f"{base}{path}"
+
+
+def run_command(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(args, check=False, capture_output=True, text=True)
+
+
+def read_cached_interface(key: str, env_file: str) -> str:
+    path = Path(env_file)
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def interface_exists(interface_name: str) -> bool:
+    return bool(interface_name) and run_command(["ip", "link", "show", interface_name]).returncode == 0
+
+
+def interface_has_carrier(interface_name: str) -> bool:
+    carrier_file = Path(f"/sys/class/net/{interface_name}/carrier")
+    if carrier_file.exists():
+        return carrier_file.read_text(encoding="utf-8").strip() == "1"
+    result = run_command(["ip", "link", "show", interface_name])
+    return "LOWER_UP" in result.stdout
+
+
+def list_ethernet_interfaces() -> list[str]:
+    result = run_command(["ip", "-o", "link", "show"])
+    interfaces: list[str] = []
+    for line in result.stdout.splitlines():
+        parts = line.split(": ", 2)
+        if len(parts) < 2:
+            continue
+        iface = parts[1].split("@", 1)[0]
+        if iface != "lo" and ETH_RE.match(iface):
+            interfaces.append(iface)
+    return interfaces
+
+
+def detect_interfaces(env_file: str = "/opt/pisowifi/instance/pisowifi.env") -> dict[str, str]:
+    cached_wan = os.environ.get("PISO_WAN_INTERFACE") or read_cached_interface("PISO_WAN_INTERFACE", env_file)
+    if cached_wan and interface_exists(cached_wan):
+        wan_interface = cached_wan
+    else:
+        wan_interface = ""
+    route_result = run_command(["ip", "route"])
+    if not wan_interface:
+        for line in route_result.stdout.splitlines():
+            if line.startswith("default "):
+                tokens = line.split()
+                if "dev" in tokens:
+                    wan_interface = tokens[tokens.index("dev") + 1]
+                    break
+    if not wan_interface:
+        raise RuntimeError("Unable to detect WAN interface from default route.")
+
+    cached_lan = os.environ.get("PISO_LAN_INTERFACE") or read_cached_interface("PISO_LAN_INTERFACE", env_file)
+    if cached_lan and interface_exists(cached_lan) and cached_lan != wan_interface:
+        return {"wan_interface": wan_interface, "lan_interface": cached_lan}
+
+    candidates = [iface for iface in list_ethernet_interfaces() if iface not in {"lo", wan_interface}]
+    lan_interface = ""
+
+    if Path("/etc/openwrt_release").exists() and "br-lan" in candidates:
+        lan_interface = "br-lan"
+    else:
+        for prefix in ("br-", "enx", "usb", "eth", "enp", "wlan"):
+            for iface in candidates:
+                if iface.startswith(prefix) and interface_has_carrier(iface):
+                    lan_interface = iface
+                    break
+            if lan_interface:
+                break
+        if not lan_interface:
+            for iface in candidates:
+                if interface_has_carrier(iface):
+                    lan_interface = iface
+                    break
+        if not lan_interface and candidates:
+            lan_interface = candidates[0]
+
+    if not lan_interface and cached_lan and interface_exists(cached_lan) and cached_lan != wan_interface:
+        lan_interface = cached_lan
+
+    if not lan_interface:
+        raise RuntimeError("Unable to detect LAN interface. Attach the USB-LAN adapter and try again.")
+
+    return {"wan_interface": wan_interface, "lan_interface": lan_interface}
+
+
+def configure_gateway(
+    wan_interface: str,
+    lan_interface: str,
+    gateway_ip: str = "10.0.0.1/24",
+    portal_ip: str = "10.0.0.1",
+    portal_port: int = 80,
+) -> None:
+    if not interface_exists(wan_interface):
+        raise RuntimeError(f"WAN interface {wan_interface} is not present.")
+    if not interface_exists(lan_interface):
+        raise RuntimeError(f"LAN interface {lan_interface} is not present.")
+    run_command(["ip", "link", "set", lan_interface, "up"])
+    run_command(["ip", "addr", "flush", "dev", lan_interface])
+    run_command(["ip", "addr", "add", gateway_ip, "dev", lan_interface])
+    run_command(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+    if run_command(["iptables", "-t", "nat", "-C", "POSTROUTING", "-o", wan_interface, "-j", "MASQUERADE"]).returncode != 0:
+        run_command(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", wan_interface, "-j", "MASQUERADE"])
+    execute_db("REPLACE INTO settings (key, value) VALUES ('wan_interface', ?)", (wan_interface,))
+    execute_db("REPLACE INTO settings (key, value) VALUES ('lan_interface', ?)", (lan_interface,))
+    execute_db("REPLACE INTO settings (key, value) VALUES ('gateway_ip', ?)", (portal_ip,))
+    execute_db("REPLACE INTO settings (key, value) VALUES ('gateway_port', ?)", (str(portal_port),))
+
+
+def recover_network(env_file: str = "/opt/pisowifi/instance/pisowifi.env") -> dict[str, str]:
+    interfaces = detect_interfaces(env_file)
+    configure_gateway(interfaces["wan_interface"], interfaces["lan_interface"])
+    restart_network()
+    return interfaces
+
+
+def restart_network() -> None:
+    if Path("/etc/openwrt_release").exists():
+        run_command(["/etc/init.d/dnsmasq", "restart"])
+        run_command(["/etc/init.d/piso-firewall", "restart"])
+        run_command(["/etc/init.d/piso-device-monitor", "restart"])
+        return
+    run_command(["systemctl", "restart", "dnsmasq"])
+    run_command(["systemctl", "restart", "piso-firewall.service"])
+    run_command(["systemctl", "restart", "piso-device-monitor.service"])

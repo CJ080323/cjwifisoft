@@ -1,0 +1,254 @@
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from flask import current_app
+
+from app.db import execute_db, log_audit, query_db
+
+
+DEVICE_FILES = (
+    Path("/etc/machine-id"),
+    Path("/var/lib/dbus/machine-id"),
+)
+SIMPLE_LICENSE_RE = re.compile(r"^CJ([A-Z0-9]{6})-([A-Z0-9]{12})$")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _cpu_serial() -> str:
+    cpuinfo = _read_text(Path("/proc/cpuinfo"))
+    for line in cpuinfo.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip().lower() in {"serial", "hardware", "revision", "model"}:
+            cleaned = value.strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def _mac_addresses() -> list[str]:
+    macs: list[str] = []
+    for path in sorted(Path("/sys/class/net").glob("*/address")):
+        interface = path.parent.name
+        if interface == "lo":
+            continue
+        mac = _read_text(path).lower()
+        if mac and mac != "00:00:00:00:00:00":
+            macs.append(f"{interface}:{mac}")
+    return macs
+
+
+def get_device_fingerprint() -> dict[str, Any]:
+    machine_id = ""
+    for path in DEVICE_FILES:
+        machine_id = _read_text(path)
+        if machine_id:
+            break
+    payload = {
+        "machine_id": machine_id,
+        "cpu_serial": _cpu_serial(),
+        "macs": _mac_addresses(),
+    }
+    fingerprint_source = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    payload["fingerprint_hash"] = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+    payload["device_id"] = f"OPI1-{payload['fingerprint_hash'][:24].upper()}"
+    return payload
+
+
+def get_device_id() -> str:
+    return get_device_fingerprint()["device_id"]
+
+
+def canonicalize_license_payload(payload: dict[str, Any]) -> str:
+    normalized = {
+        "device_id": payload.get("device_id", "").strip(),
+        "customer_name": payload.get("customer_name", "").strip(),
+        "issued_at": payload.get("issued_at", "").strip(),
+        "expires_at": (payload.get("expires_at") or "").strip(),
+    }
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+
+def sign_license_payload(payload: dict[str, Any], secret: str) -> str:
+    canonical = canonicalize_license_payload(payload)
+    return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _base32_alnum(data: bytes) -> str:
+    encoded = base64.b32encode(data).decode("ascii").rstrip("=")
+    return encoded.replace("O", "8").replace("I", "9").replace("L", "7")
+
+
+def build_simple_license_key(device_id: str, secret: str) -> str:
+    clean_device_id = device_id.strip().upper()
+    fingerprint = hashlib.sha256(clean_device_id.encode("utf-8")).digest()
+    tag = _base32_alnum(fingerprint)[:6]
+    mac = hmac.new(secret.encode("utf-8"), f"CJ1|{clean_device_id}".encode("utf-8"), hashlib.sha256).digest()
+    sig = _base32_alnum(mac)[:12]
+    return f"CJ{tag}-{sig}"
+
+
+def _is_simple_license_key(value: str) -> bool:
+    return bool(SIMPLE_LICENSE_RE.fullmatch(value.strip().upper()))
+
+
+def verify_simple_license_key(key: str, device_id: str, secret: str) -> bool:
+    clean_key = key.strip().upper()
+    if not _is_simple_license_key(clean_key):
+        return False
+    expected = build_simple_license_key(device_id, secret)
+    return hmac.compare_digest(expected, clean_key)
+
+
+def build_license_token(payload: dict[str, Any], signature: str) -> str:
+    canonical = canonicalize_license_payload(payload)
+    encoded_payload = base64.urlsafe_b64encode(canonical.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"LIC1.{encoded_payload}.{signature.strip().lower()}"
+
+
+def parse_license_token(token: str) -> tuple[dict[str, Any], str]:
+    token = token.strip()
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "LIC1":
+        raise ValueError("Invalid license token format.")
+    encoded_payload = parts[1].strip()
+    signature = parts[2].strip().lower()
+    if not encoded_payload or not signature:
+        raise ValueError("License token is incomplete.")
+    padding = "=" * ((4 - (len(encoded_payload) % 4)) % 4)
+    try:
+        payload_bytes = base64.urlsafe_b64decode((encoded_payload + padding).encode("ascii"))
+    except (ValueError, binascii.Error):
+        raise ValueError("License token payload is not valid base64.") from None
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("License token payload is not valid JSON.") from None
+    return payload, signature
+
+
+def build_license_payload(device_id: str, customer_name: str = "", issued_at: str | None = None, expires_at: str | None = None) -> dict[str, str]:
+    return {
+        "device_id": device_id.strip(),
+        "customer_name": customer_name.strip(),
+        "issued_at": (issued_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat()),
+        "expires_at": (expires_at or "").strip(),
+    }
+
+
+def license_status() -> dict[str, Any]:
+    payload_row = query_db("SELECT value FROM settings WHERE key = 'license_payload'", one=True)
+    signature_row = query_db("SELECT value FROM settings WHERE key = 'license_signature'", one=True)
+    fingerprint = get_device_fingerprint()
+    stored_payload = payload_row["value"] if payload_row else ""
+    stored_signature = signature_row["value"] if signature_row else ""
+    status = {
+        "valid": False,
+        "reason": "License not installed.",
+        "device_id": fingerprint["device_id"],
+        "fingerprint": fingerprint,
+        "license_payload": stored_payload,
+        "license_signature": stored_signature,
+        "license_token": "",
+        "simple_license_key": "",
+        "license": None,
+    }
+    if not stored_payload or not stored_signature:
+        return status
+    try:
+        payload = json.loads(stored_payload)
+    except json.JSONDecodeError:
+        status["reason"] = "Stored license payload is not valid JSON."
+        return status
+    status["license_token"] = build_license_token(payload, stored_signature)
+    status["simple_license_key"] = build_simple_license_key(fingerprint["device_id"], current_app.config["LICENSE_SIGNING_SECRET"])
+
+    expected_signature = sign_license_payload(payload, current_app.config["LICENSE_SIGNING_SECRET"])
+    if not hmac.compare_digest(expected_signature, stored_signature):
+        status["reason"] = "License signature mismatch."
+        status["license"] = payload
+        return status
+    if payload.get("device_id") != fingerprint["device_id"]:
+        status["reason"] = "License is for a different Orange Pi device."
+        status["license"] = payload
+        return status
+
+    expires_at = (payload.get("expires_at") or "").strip()
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            status["reason"] = "License expiry format is invalid."
+            status["license"] = payload
+            return status
+        now = datetime.now(timezone.utc)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry < now:
+            status["reason"] = "License has expired."
+            status["license"] = payload
+            return status
+
+    status["valid"] = True
+    status["reason"] = "License is active."
+    status["license"] = payload
+    return status
+
+
+def activate_license(payload_text: str, signature: str, actor: str = "system", license_token: str = "") -> tuple[bool, str]:
+    license_token = (license_token or "").strip()
+    payload_text = payload_text.strip()
+    signature = signature.strip().lower()
+    if license_token and _is_simple_license_key(license_token):
+        device_id = get_device_id()
+        if not verify_simple_license_key(license_token, device_id, current_app.config["LICENSE_SIGNING_SECRET"]):
+            return False, "License key is invalid for this Orange Pi device."
+        payload = build_license_payload(device_id=device_id, customer_name="", issued_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(), expires_at="")
+        signature = sign_license_payload(payload, current_app.config["LICENSE_SIGNING_SECRET"])
+    elif license_token:
+        return False, "Invalid license key format. Expected CJXXXXXX-XXXXXXXXXXXX."
+    else:
+        return False, "License key is required."
+
+    expected_signature = sign_license_payload(payload, current_app.config["LICENSE_SIGNING_SECRET"])
+    if not hmac.compare_digest(expected_signature, signature):
+        return False, "License signature is invalid."
+    if payload.get("device_id") != get_device_id():
+        return False, "This license belongs to a different Orange Pi device ID."
+
+    expires_at = (payload.get("expires_at") or "").strip()
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False, "License expiry must use ISO datetime format."
+        now = datetime.now(timezone.utc)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry < now:
+            return False, "License is already expired."
+
+    execute_db("UPDATE settings SET value = ? WHERE key = 'license_payload'", (canonicalize_license_payload(payload),))
+    execute_db("UPDATE settings SET value = ? WHERE key = 'license_signature'", (signature,))
+    log_audit(actor, "license_activated", f"device_id={payload.get('device_id', '')}")
+    return True, "License activated successfully."
+
+
+def clear_license(actor: str = "system") -> None:
+    execute_db("UPDATE settings SET value = '' WHERE key = 'license_payload'")
+    execute_db("UPDATE settings SET value = '' WHERE key = 'license_signature'")
+    log_audit(actor, "license_cleared", f"device_id={get_device_id()}")

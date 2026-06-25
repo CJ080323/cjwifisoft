@@ -1,0 +1,73 @@
+from app.db import execute_db, log_audit, query_db
+from .admin_tools import unblock_expired_devices
+from .device_monitor import detect_duplicate_macs
+from .firewall import authorize_device, revoke_device
+from .session_utils import remaining_seconds
+from .sessions import end_session
+
+
+def refresh_active_sessions() -> dict:
+    active = query_db("SELECT * FROM sessions WHERE state = 'active'")
+    expired = 0
+    refreshed = 0
+    for session in active:
+        seconds = remaining_seconds(session)
+        if seconds <= 0:
+            end_session(session["id"], "expired")
+            expired += 1
+            continue
+        execute_db(
+            "UPDATE sessions SET minutes_remaining = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+            (((seconds + 59) // 60), session["id"]),
+        )
+        authorize_device(session["mac_address"], session["ip_address"], session["rate_up"], session["rate_down"])
+        refreshed += 1
+    return {"expired": expired, "refreshed": refreshed}
+
+
+def cleanup_paused(max_pause_seconds: int) -> int:
+    rows = query_db(
+        """
+        SELECT * FROM sessions
+        WHERE state = 'paused'
+        AND pause_started_at IS NOT NULL
+        AND strftime('%s', 'now') - strftime('%s', pause_started_at) > ?
+        """,
+        (max_pause_seconds,),
+    )
+    for row in rows:
+        end_session(row["id"], "expired")
+    return len(rows)
+
+def handle_duplicate_macs(block_minutes: int) -> int:
+    duplicates = detect_duplicate_macs()
+    count = 0
+    for mac_address, ip_addresses in duplicates.items():
+        session = query_db("SELECT id, ip_address FROM sessions WHERE mac_address = ? AND state IN ('active', 'paused')", (mac_address,), one=True)
+        if session:
+            end_session(session["id"], "duplicate_mac")
+        execute_db(
+            """
+            UPDATE devices
+            SET auth_state = 'blocked',
+                blocked_until = datetime('now', '+' || ? || ' minutes'),
+                block_reason = ?
+            WHERE mac_address = ?
+            """,
+            (block_minutes, f"duplicate MAC observed on {', '.join(sorted(ip_addresses))}", mac_address),
+        )
+        for ip_address in ip_addresses:
+            revoke_device(mac_address, ip_address)
+        log_audit("watchdog", "duplicate_mac", f"{mac_address} ips={','.join(sorted(ip_addresses))}")
+        count += 1
+    return count
+
+
+def collect_metrics() -> dict:
+    unblock_expired_devices()
+    duplicate_minutes = int(query_db("SELECT value FROM settings WHERE key = 'duplicate_mac_block_minutes'", one=True)["value"])
+    return {
+        "sessions": refresh_active_sessions(),
+        "paused_cleaned": cleanup_paused(43200),
+        "duplicate_macs": handle_duplicate_macs(duplicate_minutes),
+    }

@@ -1,0 +1,222 @@
+import secrets
+
+from flask import current_app
+
+from app.db import execute_db, log_audit, query_db
+from .firewall import authorize_device, revoke_device
+from .session_utils import remaining_minutes, remaining_seconds
+
+
+def hydrate_session(session):
+    if not session:
+        return None
+    session = dict(session)
+    session["remaining_seconds"] = remaining_seconds(session)
+    session["minutes_remaining"] = remaining_minutes(session)
+    return session
+
+
+def sync_session_access(session):
+    if not session:
+        return None
+
+    session = dict(session)
+    if session.get("blocked_until"):
+        blocked = query_db("SELECT datetime(?) > datetime('now') AS is_blocked", (session["blocked_until"],), one=True)
+        if blocked and blocked["is_blocked"]:
+            end_session(session["id"], "blocked")
+            return None
+
+    if session["state"] == "active":
+        seconds = remaining_seconds(session)
+        if seconds <= 0:
+            end_session(session["id"], "expired")
+            return None
+
+        minutes = (seconds + 59) // 60
+        execute_db(
+            """
+            UPDATE sessions
+            SET last_seen = CURRENT_TIMESTAMP, ip_address = ?, minutes_remaining = ?
+            WHERE id = ?
+            """,
+            (session["ip_address"], minutes, session["id"]),
+        )
+        execute_db(
+            """
+            UPDATE devices
+            SET auth_state = 'authorized', active_token = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP
+            WHERE mac_address = ?
+            """,
+            (session["token"], session["ip_address"], session["mac_address"]),
+        )
+        authorize_device(session["mac_address"], session["ip_address"], session["rate_up"], session["rate_down"])
+
+    if session["state"] == "paused":
+        remaining = int(session["pause_remaining_seconds"] or 0)
+        if remaining <= 0:
+            end_session(session["id"], "expired")
+            return None
+        revoke_device(session["mac_address"], session["ip_address"])
+
+    return hydrate_session(query_db("SELECT * FROM sessions WHERE id = ?", (session["id"],), one=True))
+
+
+def current_session_for_mac(mac_address: str):
+    row = query_db(
+        """
+        SELECT s.*, d.hostname, d.blocked_until, d.block_reason
+        FROM sessions s
+        JOIN devices d ON d.id = s.device_id
+        WHERE s.mac_address = ? AND s.state IN ('active', 'paused')
+        ORDER BY s.id DESC
+        LIMIT 1
+        """,
+        (mac_address,),
+        one=True,
+    )
+    return sync_session_access(row)
+
+
+def create_session(device_id: int, mac_address: str, ip_address: str, minutes: int, rate_up: str, rate_down: str, source: str, voucher_id=None) -> str:
+    token = secrets.token_urlsafe(current_app.config["SESSION_TOKEN_BYTES"])
+    execute_db("UPDATE sessions SET state = 'replaced', end_time = CURRENT_TIMESTAMP WHERE mac_address = ? AND state IN ('active', 'paused')", (mac_address,))
+    execute_db(
+        """
+        INSERT INTO sessions (
+            device_id, voucher_id, token, start_time, end_time, minutes_total,
+            minutes_remaining, ip_address, mac_address, rate_up, rate_down, source
+        )
+        VALUES (
+            ?, ?, ?, CURRENT_TIMESTAMP, datetime('now', '+' || ? || ' minutes'),
+            ?, ?, ?, ?, ?, ?, ?
+        )
+        """,
+        (device_id, voucher_id, token, minutes, minutes, minutes, ip_address, mac_address, rate_up, rate_down, source),
+    )
+    execute_db(
+        """
+        UPDATE devices
+        SET auth_state = 'authorized', active_token = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP,
+            blocked_until = NULL, block_reason = NULL
+        WHERE id = ?
+        """,
+        (token, ip_address, device_id),
+    )
+    authorize_device(mac_address, ip_address, rate_up, rate_down)
+    log_audit("system", "create_session", f"{mac_address} source={source} minutes={minutes}")
+    return token
+
+
+def pause_session(session_id: int) -> None:
+    session = query_db("SELECT * FROM sessions WHERE id = ?", (session_id,), one=True)
+    if not session or session["state"] != "active":
+        return
+    seconds = remaining_seconds(session)
+    execute_db(
+        """
+        UPDATE sessions
+        SET state = 'paused', pause_started_at = CURRENT_TIMESTAMP,
+            pause_remaining_seconds = ?, minutes_remaining = ?
+        WHERE id = ?
+        """,
+        (seconds, (seconds + 59) // 60, session_id),
+    )
+    revoke_device(session["mac_address"], session["ip_address"])
+    execute_db("UPDATE devices SET auth_state = 'paused' WHERE mac_address = ?", (session["mac_address"],))
+    log_audit("system", "pause_session", f"{session['mac_address']} seconds={seconds}")
+
+
+def resume_session(session_id: int) -> None:
+    session = query_db("SELECT * FROM sessions WHERE id = ?", (session_id,), one=True)
+    if not session or session["state"] != "paused":
+        return
+    remaining = int(session["pause_remaining_seconds"] or 0)
+    if remaining <= 0:
+        end_session(session_id, "expired")
+        return
+    execute_db(
+        """
+        UPDATE sessions
+        SET state = 'active', pause_started_at = NULL,
+            end_time = datetime('now', '+' || ? || ' seconds'),
+            pause_remaining_seconds = NULL, minutes_remaining = ?, last_seen = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (remaining, (remaining + 59) // 60, session_id),
+    )
+    authorize_device(session["mac_address"], session["ip_address"], session["rate_up"], session["rate_down"])
+    execute_db(
+        "UPDATE devices SET auth_state = 'authorized', active_token = ? WHERE mac_address = ?",
+        (session["token"], session["mac_address"]),
+    )
+    log_audit("system", "resume_session", f"{session['mac_address']} seconds={remaining}")
+
+
+def heartbeat_session(token: str, mac_address: str, ip_address: str):
+    session = query_db(
+        """
+        SELECT s.*, d.blocked_until, d.block_reason
+        FROM sessions s
+        JOIN devices d ON d.mac_address = s.mac_address
+        WHERE s.token = ? AND s.mac_address = ? AND s.state IN ('active', 'paused')
+        """,
+        (token, mac_address),
+        one=True,
+    )
+    if not session:
+        return None
+    session = dict(session)
+    session["ip_address"] = ip_address
+    return sync_session_access(session)
+
+
+def add_time_to_session(session_id: int, minutes: int) -> None:
+    session = query_db("SELECT * FROM sessions WHERE id = ?", (session_id,), one=True)
+    if not session:
+        return
+    if session["state"] == "paused":
+        remaining = int(session["pause_remaining_seconds"] or 0) + (minutes * 60)
+        execute_db(
+            """
+            UPDATE sessions
+            SET pause_remaining_seconds = ?, minutes_total = minutes_total + ?, minutes_remaining = ?
+            WHERE id = ?
+            """,
+            (remaining, minutes, (remaining + 59) // 60, session_id),
+        )
+    else:
+        execute_db(
+            """
+            UPDATE sessions
+            SET end_time = datetime(COALESCE(end_time, CURRENT_TIMESTAMP), '+' || ? || ' minutes'),
+                minutes_total = minutes_total + ?,
+                minutes_remaining = minutes_remaining + ?
+            WHERE id = ?
+            """,
+            (minutes, minutes, minutes, session_id),
+        )
+    log_audit("admin", "add_time_to_session", f"session={session_id} minutes={minutes}")
+
+
+def end_session(session_id: int, reason: str = "expired") -> None:
+    session = query_db("SELECT * FROM sessions WHERE id = ?", (session_id,), one=True)
+    if not session:
+        return
+    remaining = remaining_minutes(session)
+    execute_db(
+        """
+        UPDATE sessions
+        SET state = ?, end_time = CURRENT_TIMESTAMP, minutes_remaining = 0, pause_remaining_seconds = 0
+        WHERE id = ?
+        """,
+        (reason, session_id),
+    )
+    execute_db("UPDATE devices SET auth_state = 'blocked', active_token = NULL WHERE mac_address = ?", (session["mac_address"],))
+    if session["voucher_id"] and reason in ("closed", "terminated", "duplicate_mac"):
+        execute_db(
+            "UPDATE vouchers SET minutes_remaining = ? WHERE id = ?",
+            (remaining, session["voucher_id"]),
+        )
+    revoke_device(session["mac_address"], session["ip_address"])
+    log_audit("system", "end_session", f"{session['mac_address']} reason={reason}")

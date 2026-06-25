@@ -1,0 +1,19 @@
+from app.db import query_db
+
+
+def remaining_seconds(session) -> int:
+    if not session:
+        return 0
+    if session["state"] == "paused":
+        return max(0, int(session["pause_remaining_seconds"] or 0))
+    row = query_db(
+        "SELECT MAX(0, CAST((strftime('%s', ?) - strftime('%s', 'now')) AS INTEGER)) AS remaining",
+        (session["end_time"],),
+        one=True,
+    )
+    return int(row["remaining"] or 0)
+
+
+def remaining_minutes(session) -> int:
+    seconds = remaining_seconds(session)
+    return (seconds + 59) // 60

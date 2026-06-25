@@ -1,0 +1,48 @@
+import secrets
+import string
+
+from app.db import execute_db, query_db
+
+
+ALPHABET = string.ascii_uppercase + string.digits
+
+
+def generate_code(length: int = 10) -> str:
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))
+
+
+def create_vouchers(plan_id: int, count: int):
+    plan = query_db("SELECT * FROM plans WHERE id = ?", (plan_id,), one=True)
+    if not plan:
+        raise ValueError("Unknown plan")
+    codes = []
+    for _ in range(count):
+        code = generate_code()
+        execute_db(
+            """
+            INSERT INTO vouchers (code, plan_id, minutes_total, minutes_remaining, price)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (code, plan["id"], plan["minutes"], plan["minutes"], plan["price"]),
+        )
+        codes.append(code)
+    return codes
+
+
+def redeem_voucher(code: str, mac_address: str):
+    voucher = query_db("SELECT * FROM vouchers WHERE code = ?", (code.strip().upper(),), one=True)
+    if not voucher:
+        return None, "Voucher not found."
+    if voucher["is_used"] and voucher["bound_mac"] != mac_address:
+        return None, "Voucher already used by another device."
+    if voucher["minutes_remaining"] <= 0:
+        return None, "Voucher has no time remaining."
+    execute_db(
+        """
+        UPDATE vouchers
+        SET is_used = 1, bound_mac = COALESCE(bound_mac, ?), redeemed_at = COALESCE(redeemed_at, CURRENT_TIMESTAMP)
+        WHERE id = ?
+        """,
+        (mac_address, voucher["id"]),
+    )
+    return query_db("SELECT * FROM vouchers WHERE id = ?", (voucher["id"],), one=True), None

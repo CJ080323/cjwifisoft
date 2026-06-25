@@ -1,0 +1,30 @@
+from pathlib import Path
+
+from flask import current_app
+
+
+def read_interface_bytes(interface_name: str) -> dict[str, int]:
+    net_dev = Path("/proc/net/dev")
+    if not net_dev.exists():
+        return {"rx_bytes": 0, "tx_bytes": 0}
+    for line in net_dev.read_text(encoding="utf-8").splitlines()[2:]:
+        if ":" not in line:
+            continue
+        iface, stats = line.split(":", 1)
+        if iface.strip() != interface_name:
+            continue
+        values = stats.split()
+        if len(values) >= 16:
+            return {"rx_bytes": int(values[0]), "tx_bytes": int(values[8])}
+    return {"rx_bytes": 0, "tx_bytes": 0}
+
+
+def get_bandwidth_snapshot() -> dict[str, dict[str, int] | str]:
+    lan_if = current_app.config["LAN_INTERFACE"]
+    wan_if = current_app.config["WAN_INTERFACE"]
+    return {
+        "lan_interface": lan_if,
+        "wan_interface": wan_if,
+        "lan": read_interface_bytes(lan_if),
+        "wan": read_interface_bytes(wan_if),
+    }
